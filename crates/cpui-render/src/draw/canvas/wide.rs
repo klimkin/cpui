@@ -249,3 +249,94 @@ wide! {
         }
     }
 }
+
+/// As [`wide!`], and also exposes the plain build as `$scalar`, so callers can pick it and tests
+/// can compare both builds.
+macro_rules! wide_pair {
+    ($(#[$doc:meta])* fn $name:ident / $scalar:ident $(<const $c:ident: $ct:ty>)?
+        ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        $(#[$doc])*
+        pub(super) fn $name $(<const $c: $ct>)? ($($arg: $ty),*) $(-> $ret)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn avx2 $(<const $c: $ct>)? ($($arg: $ty),*) $(-> $ret)? {
+                    $scalar $(::<$c>)? ($($arg),*)
+                }
+
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 support was checked above.
+                    return unsafe { avx2 $(::<$c>)? ($($arg),*) };
+                }
+            }
+            $scalar $(::<$c>)? ($($arg),*)
+        }
+
+        $(#[$doc])*
+        #[inline(always)]
+        pub(super) fn $scalar $(<const $c: $ct>)? ($($arg: $ty),*) $(-> $ret)? $body
+    };
+}
+
+/// Source row `line` of non-premultiplied RGBA8 as `0xAARRGGBB`.
+#[inline(always)]
+fn argb(line: &[u8], x: usize) -> u32 {
+    let rgba = u32::from_le_bytes([line[x], line[x + 1], line[x + 2], line[x + 3]]);
+    (rgba & 0xff00_ff00) | ((rgba >> 16) & 0xff) | ((rgba & 0xff) << 16)
+}
+
+wide_pair! {
+    /// Sets `out` to the pixels of RGBA8 `line` at byte offsets `cols`, as `0xAARRGGBB`, and
+    /// returns whether they are all opaque and whether they are all transparent.
+    fn gather / gather_scalar(out: &mut [u32], line: &[u8], cols: &[u32]) -> (bool, bool) {
+        let (mut and, mut or) = (0xff00_0000u32, 0u32);
+        for (p, &x) in out.iter_mut().zip(cols) {
+            let c = argb(line, x as usize);
+            *p = c;
+            and &= c;
+            or |= c;
+        }
+        (and >> 24 == 0xff, or >> 24 == 0)
+    }
+}
+
+wide_pair! {
+    /// Blends each non-premultiplied pixel of `src` over the matching pixel of `row` at
+    /// `opacity` (1–255), as `blend` (or `blend_alpha` with `ALPHA`) does, without branches:
+    /// transparent pixels keep `row`, and `mix` at alpha 255 gives the source.
+    fn blend_src / blend_src_scalar<const ALPHA: bool>(row: &mut [u32], src: &[u32], opacity: u32) {
+        for (p, &s) in row.iter_mut().zip(src) {
+            let a = s >> 24;
+            let sa = div255(a * opacity);
+            let m = if ALPHA { mix_alpha(*p, s, sa) } else { mix(*p, s, sa) };
+            *p = if a == 0 { *p } else { m };
+        }
+    }
+}
+
+wide_pair! {
+    /// Sets `out` to the pixels of RGBA8 `line` as `0xAARRGGBB`.
+    fn swizzle / swizzle_scalar(out: &mut [u32], line: &[u8]) {
+        for (p, rgba) in out.iter_mut().zip(line.as_chunks::<4>().0) {
+            let rgba = u32::from_le_bytes(*rgba);
+            *p = (rgba & 0xff00_ff00) | ((rgba >> 16) & 0xff) | ((rgba & 0xff) << 16);
+        }
+    }
+}
+
+wide_pair! {
+    /// Sets `out` to the pixels of `line` at `cols`, and returns whether they are all opaque and
+    /// whether they are all transparent.
+    fn pick / pick_scalar(out: &mut [u32], line: &[u32], cols: &[u32]) -> (bool, bool) {
+        let (mut and, mut or) = (0xff00_0000u32, 0u32);
+        let last = line.len() - 1;
+        for (p, &x) in out.iter_mut().zip(cols) {
+            // Columns are in range; the clamp lets the loop go without a bounds check.
+            let c = line[(x as usize).min(last)];
+            *p = c;
+            and &= c;
+            or |= c;
+        }
+        (and >> 24 == 0xff, or >> 24 == 0)
+    }
+}

@@ -221,6 +221,39 @@ pub(crate) struct Shape {
     alpha: bool,
 }
 
+/// How [`Canvas::rgba_scaled`] draws; each method adds one step to the one before. Evaluation
+/// only: picked once per process from `CPUI_SCALED`, the fastest by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Scaled {
+    /// The 0.4.3 loop.
+    Orig,
+    /// Columns looked up once per call; each row converted, then blended per pixel.
+    Table,
+    /// A source row repeated by the rows below is converted once.
+    Reuse,
+    /// Opaque rows at full opacity are copied, transparent rows skipped.
+    Opaque,
+    /// The other rows blended without branches, in the baseline build.
+    Branchless,
+    /// The conversion and the blending in the AVX2 build when the CPU has it.
+    Avx2,
+    /// As `Avx2`, converting each source row whole, then picking its columns.
+    Swizzle,
+}
+
+pub(crate) fn scaled_mode() -> Scaled {
+    static MODE: std::sync::OnceLock<Scaled> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("CPUI_SCALED").as_deref() {
+        Ok("orig") => Scaled::Orig,
+        Ok("table") => Scaled::Table,
+        Ok("reuse") => Scaled::Reuse,
+        Ok("opaque") => Scaled::Opaque,
+        Ok("branchless") => Scaled::Branchless,
+        Ok("avx2") => Scaled::Avx2,
+        _ => Scaled::Swizzle,
+    })
+}
+
 /// `x / 255` rounded, exact for `0..=65025`.
 #[inline(always)]
 fn div255(x: u32) -> u32 {
@@ -1022,6 +1055,11 @@ impl Canvas<'_> {
     /// Panics if `data` is shorter than 4 bytes per pixel of `area` and the visible part reaches
     /// past it.
     pub(crate) fn rgba(&mut self, area: IRect, data: &[u8], opacity: u32, clip: IRect) {
+        // Unscaled is scaled by one: the step is exactly one source pixel and rows map 1:1.
+        if scaled_mode() >= Scaled::Table {
+            let size = (area.width(), area.height());
+            return self.rgba_scaled_with(scaled_mode(), area, size, data, opacity, clip);
+        }
         match self.alpha {
             true => self.rgba_as::<true>(area, data, opacity, clip),
             false => self.rgba_as::<false>(area, data, opacity, clip),
@@ -1071,9 +1109,97 @@ impl Canvas<'_> {
         opacity: u32,
         clip: IRect,
     ) {
-        match self.alpha {
-            true => self.rgba_scaled_as::<true>(area, (width, height), data, opacity, clip),
-            false => self.rgba_scaled_as::<false>(area, (width, height), data, opacity, clip),
+        self.rgba_scaled_with(scaled_mode(), area, (width, height), data, opacity, clip);
+    }
+
+    /// [`Self::rgba_scaled`] by the method `mode`.
+    pub(crate) fn rgba_scaled_with(
+        &mut self,
+        mode: Scaled,
+        area: IRect,
+        (width, height): (usize, usize),
+        data: &[u8],
+        opacity: u32,
+        clip: IRect,
+    ) {
+        match (mode, self.alpha) {
+            (Scaled::Orig, true) => {
+                self.rgba_scaled_as::<true>(area, (width, height), data, opacity, clip)
+            }
+            (Scaled::Orig, false) => {
+                self.rgba_scaled_as::<false>(area, (width, height), data, opacity, clip)
+            }
+            (_, true) => self.rgba_rows::<true>(mode, area, (width, height), data, opacity, clip),
+            (_, false) => self.rgba_rows::<false>(mode, area, (width, height), data, opacity, clip),
+        }
+    }
+
+    /// [`Self::rgba_scaled`] a row at a time: the source columns are looked up once per call, a
+    /// source row is converted once however many rows repeat it, a row of opaque pixels at full
+    /// opacity is copied and one of transparent pixels skipped. `mode` picks how many of these
+    /// steps run, for measuring each.
+    fn rgba_rows<const ALPHA: bool>(
+        &mut self,
+        mode: Scaled,
+        area: IRect,
+        (width, height): (usize, usize),
+        data: &[u8],
+        opacity: u32,
+        clip: IRect,
+    ) {
+        let Some(v) = self.visible(area, clip) else {
+            return;
+        };
+        if width == 0 || height == 0 || opacity == 0 {
+            return;
+        }
+        let (w, h) = (area.width(), area.height());
+        // The same columns as `rgba_scaled_as`, as byte offsets into a source row.
+        let step = ((width as u64) << 32).div_ceil(w as u64);
+        let first = (v.x0 - area.x0) as u64 * step;
+        let cols: Vec<u32> = (0..v.width() as u64)
+            .map(|i| (((first + i * step) >> 32) as usize).min(width - 1) as u32 * 4)
+            .collect();
+        let cols_px: Vec<u32> = cols.iter().map(|x| x / 4).collect();
+        let mut src = vec![0u32; cols.len()];
+        let mut line32 = vec![0u32; if mode >= Scaled::Swizzle { width } else { 0 }];
+        let (mut last, mut opaque, mut clear) = (usize::MAX, false, false);
+        for y in v.y0..v.y1 {
+            let row = ((y - area.y0) as usize * height / h).min(height - 1);
+            if row != last || mode < Scaled::Reuse {
+                let line = &data[row * width * 4..(row + 1) * width * 4];
+                (opaque, clear) = match mode {
+                    Scaled::Swizzle => {
+                        wide::swizzle(&mut line32, line);
+                        wide::pick(&mut src, &line32, &cols_px)
+                    }
+                    Scaled::Avx2 => wide::gather(&mut src, line, &cols),
+                    _ => wide::gather_scalar(&mut src, line, &cols),
+                };
+                last = row;
+            }
+            let out = self.row(y, v);
+            if mode >= Scaled::Opaque {
+                if clear {
+                    continue;
+                }
+                if opaque && opacity >= 255 {
+                    out.copy_from_slice(&src);
+                    continue;
+                }
+            }
+            match mode {
+                Scaled::Avx2 | Scaled::Swizzle => wide::blend_src::<ALPHA>(out, &src, opacity),
+                Scaled::Branchless => wide::blend_src_scalar::<ALPHA>(out, &src, opacity),
+                _ => {
+                    for (p, &color) in out.iter_mut().zip(&src) {
+                        *p = match ALPHA {
+                            true => blend_alpha(*p, color, opacity),
+                            false => blend(*p, color, opacity),
+                        };
+                    }
+                }
+            }
         }
     }
 
