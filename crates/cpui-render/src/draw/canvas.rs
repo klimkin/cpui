@@ -3,6 +3,7 @@
 //! [`Canvas`] works in physical pixels; [`Stroke`] coordinates are logical pixels.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::ops::Range;
 
 use crate::geometry::pixel;
 use crate::parallel;
@@ -219,39 +220,6 @@ pub(crate) struct Shape {
     stride: usize,
     region: IRect,
     alpha: bool,
-}
-
-/// How [`Canvas::rgba_scaled`] draws; each method adds one step to the one before. Evaluation
-/// only: picked once per process from `CPUI_SCALED`, the fastest by default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Scaled {
-    /// The 0.4.3 loop.
-    Orig,
-    /// Columns looked up once per call; each row converted, then blended per pixel.
-    Table,
-    /// A source row repeated by the rows below is converted once.
-    Reuse,
-    /// Opaque rows at full opacity are copied, transparent rows skipped.
-    Opaque,
-    /// The other rows blended without branches, in the baseline build.
-    Branchless,
-    /// The conversion and the blending in the AVX2 build when the CPU has it.
-    Avx2,
-    /// As `Avx2`, converting each source row whole, then picking its columns.
-    Swizzle,
-}
-
-pub(crate) fn scaled_mode() -> Scaled {
-    static MODE: std::sync::OnceLock<Scaled> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("CPUI_SCALED").as_deref() {
-        Ok("orig") => Scaled::Orig,
-        Ok("table") => Scaled::Table,
-        Ok("reuse") => Scaled::Reuse,
-        Ok("opaque") => Scaled::Opaque,
-        Ok("branchless") => Scaled::Branchless,
-        Ok("avx2") => Scaled::Avx2,
-        _ => Scaled::Swizzle,
-    })
 }
 
 /// `x / 255` rounded, exact for `0..=65025`.
@@ -1055,18 +1023,15 @@ impl Canvas<'_> {
     /// Panics if `data` is shorter than 4 bytes per pixel of `area` and the visible part reaches
     /// past it.
     pub(crate) fn rgba(&mut self, area: IRect, data: &[u8], opacity: u32, clip: IRect) {
-        // Unscaled is scaled by one: the step is exactly one source pixel and rows map 1:1.
-        if scaled_mode() >= Scaled::Table {
-            let size = (area.width(), area.height());
-            return self.rgba_scaled_with(scaled_mode(), area, size, data, opacity, clip);
-        }
+        let size = (area.width(), area.height());
         match self.alpha {
-            true => self.rgba_as::<true>(area, data, opacity, clip),
-            false => self.rgba_as::<false>(area, data, opacity, clip),
+            true => self.rgba_rows::<true>(area, size, data, opacity, clip),
+            false => self.rgba_rows::<false>(area, size, data, opacity, clip),
         }
     }
 
-    /// [`Self::rgba`] with the canvas mode fixed, so that its loops do not branch on it.
+    /// The per-pixel loop [`Self::rgba`] used to run, as the tests' reference.
+    #[cfg(test)]
     fn rgba_as<const ALPHA: bool>(&mut self, area: IRect, data: &[u8], opacity: u32, clip: IRect) {
         let Some(v) = self.visible(area, clip) else {
             return;
@@ -1109,44 +1074,37 @@ impl Canvas<'_> {
         opacity: u32,
         clip: IRect,
     ) {
-        self.rgba_scaled_with(scaled_mode(), area, (width, height), data, opacity, clip);
-    }
-
-    /// [`Self::rgba_scaled`] by the method `mode`.
-    pub(crate) fn rgba_scaled_with(
-        &mut self,
-        mode: Scaled,
-        area: IRect,
-        (width, height): (usize, usize),
-        data: &[u8],
-        opacity: u32,
-        clip: IRect,
-    ) {
-        match (mode, self.alpha) {
-            (Scaled::Orig, true) => {
-                self.rgba_scaled_as::<true>(area, (width, height), data, opacity, clip)
-            }
-            (Scaled::Orig, false) => {
-                self.rgba_scaled_as::<false>(area, (width, height), data, opacity, clip)
-            }
-            (_, true) => self.rgba_rows::<true>(mode, area, (width, height), data, opacity, clip),
-            (_, false) => self.rgba_rows::<false>(mode, area, (width, height), data, opacity, clip),
+        match self.alpha {
+            true => self.rgba_rows::<true>(area, (width, height), data, opacity, clip),
+            false => self.rgba_rows::<false>(area, (width, height), data, opacity, clip),
         }
     }
 
-    /// [`Self::rgba_scaled`] a row at a time: the source columns are looked up once per call, a
-    /// source row is converted once however many rows repeat it, a row of opaque pixels at full
-    /// opacity is copied and one of transparent pixels skipped. `mode` picks how many of these
-    /// steps run, for measuring each.
+    /// Draws the bitmap of `size` into `area` a row at a time, for [`Self::rgba`] and
+    /// [`Self::rgba_scaled`]. A source row is converted once however many rows repeat it, a row
+    /// of opaque pixels at full opacity is copied, and one of transparent pixels is skipped.
     fn rgba_rows<const ALPHA: bool>(
         &mut self,
-        mode: Scaled,
         area: IRect,
         (width, height): (usize, usize),
         data: &[u8],
         opacity: u32,
         clip: IRect,
     ) {
+        /// Where a row of source pixels comes from.
+        enum Columns {
+            /// The visible columns one to one, as unscaled.
+            Slice,
+            /// Picked from the source columns the visible ones span, converted at once.
+            Span {
+                span: Range<usize>,
+                cols: Vec<u32>,
+                converted: Vec<u32>,
+            },
+            /// Gathered one by one, when they are few next to the span.
+            Gather(Vec<u32>),
+        }
+
         let Some(v) = self.visible(area, clip) else {
             return;
         };
@@ -1154,56 +1112,63 @@ impl Canvas<'_> {
             return;
         }
         let (w, h) = (area.width(), area.height());
-        // The same columns as `rgba_scaled_as`, as byte offsets into a source row.
-        let step = ((width as u64) << 32).div_ceil(w as u64);
-        let first = (v.x0 - area.x0) as u64 * step;
-        let cols: Vec<u32> = (0..v.width() as u64)
-            .map(|i| (((first + i * step) >> 32) as usize).min(width - 1) as u32 * 4)
-            .collect();
-        let cols_px: Vec<u32> = cols.iter().map(|x| x / 4).collect();
-        let mut src = vec![0u32; cols.len()];
-        let mut line32 = vec![0u32; if mode >= Scaled::Swizzle { width } else { 0 }];
+        let (x0, n) = ((v.x0 - area.x0) as usize, v.width());
+        let mut columns = if width == w {
+            Columns::Slice
+        } else {
+            // The same columns as `rgba_scaled_as`.
+            let step = ((width as u64) << 32).div_ceil(w as u64);
+            let first = x0 as u64 * step;
+            let cols: Vec<u32> = (0..n as u64)
+                .map(|i| (((first + i * step) >> 32) as usize).min(width - 1) as u32)
+                .collect();
+            // Columns never decrease, so the visible ones span cols[0]..=cols[n - 1].
+            let span = cols[0] as usize..cols[n - 1] as usize + 1;
+            // With fewer than one visible column in 16 spanned columns, gathering beats
+            // converting the span.
+            match n * 16 >= span.len() {
+                true => Columns::Span {
+                    span,
+                    cols,
+                    converted: vec![0; width],
+                },
+                false => Columns::Gather(cols),
+            }
+        };
+        let mut src = vec![0u32; n];
         let (mut last, mut opaque, mut clear) = (usize::MAX, false, false);
         for y in v.y0..v.y1 {
             let row = ((y - area.y0) as usize * height / h).min(height - 1);
-            if row != last || mode < Scaled::Reuse {
-                let line = &data[row * width * 4..(row + 1) * width * 4];
-                (opaque, clear) = match mode {
-                    Scaled::Swizzle => {
-                        wide::swizzle(&mut line32, line);
-                        wide::pick(&mut src, &line32, &cols_px)
+            if row != last {
+                let line = &data[row * width * 4..];
+                (opaque, clear) = match &mut columns {
+                    Columns::Slice => wide::swizzle_flagged(&mut src, &line[x0 * 4..(x0 + n) * 4]),
+                    Columns::Span {
+                        span,
+                        cols,
+                        converted,
+                    } => {
+                        let bytes = &line[span.start * 4..span.end * 4];
+                        wide::swizzle(&mut converted[span.clone()], bytes);
+                        wide::pick(&mut src, converted, cols)
                     }
-                    Scaled::Avx2 => wide::gather(&mut src, line, &cols),
-                    _ => wide::gather_scalar(&mut src, line, &cols),
+                    Columns::Gather(cols) => wide::gather(&mut src, &line[..width * 4], cols),
                 };
                 last = row;
             }
-            let out = self.row(y, v);
-            if mode >= Scaled::Opaque {
-                if clear {
-                    continue;
-                }
-                if opaque && opacity >= 255 {
-                    out.copy_from_slice(&src);
-                    continue;
-                }
+            if clear {
+                continue;
             }
-            match mode {
-                Scaled::Avx2 | Scaled::Swizzle => wide::blend_src::<ALPHA>(out, &src, opacity),
-                Scaled::Branchless => wide::blend_src_scalar::<ALPHA>(out, &src, opacity),
-                _ => {
-                    for (p, &color) in out.iter_mut().zip(&src) {
-                        *p = match ALPHA {
-                            true => blend_alpha(*p, color, opacity),
-                            false => blend(*p, color, opacity),
-                        };
-                    }
-                }
+            let out = self.row(y, v);
+            match opaque && opacity >= 255 {
+                true => out.copy_from_slice(&src),
+                false => wide::blend_src::<ALPHA>(out, &src, opacity),
             }
         }
     }
 
-    /// [`Self::rgba_scaled`] with the canvas mode fixed, so that its loops do not branch on it.
+    /// The per-pixel loop [`Self::rgba_scaled`] used to run, as the tests' reference.
+    #[cfg(test)]
     fn rgba_scaled_as<const ALPHA: bool>(
         &mut self,
         area: IRect,

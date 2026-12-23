@@ -608,19 +608,23 @@ fn random_alpha(rng: &mut Rng) -> u8 {
 }
 
 #[test]
-fn every_scaled_method_matches_the_original_bit_for_bit() {
+fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let modes = [
-        Scaled::Table,
-        Scaled::Reuse,
-        Scaled::Opaque,
-        Scaled::Branchless,
-        Scaled::Avx2,
-        Scaled::Swizzle,
-    ];
     for case in 0..3000 {
         let (cw, ch) = (1 + rng.below(90) as usize, 1 + rng.below(90) as usize);
-        let (sw, sh) = (1 + rng.below(70) as usize, 1 + rng.below(70) as usize);
+        let area = IRect::new(
+            rng.below(cw as u32 + 20) as i32 - 10,
+            rng.below(ch as u32 + 20) as i32 - 10,
+            1 + rng.below(140) as i32,
+            1 + rng.below(140) as i32,
+        );
+        // Sources as wide as the area take their columns one to one; much wider ones, beyond
+        // 16 visible pixels each, gather them.
+        let sw = match rng.below(4) {
+            0 => area.width(),
+            _ => 1 + rng.below(300) as usize,
+        };
+        let sh = 1 + rng.below(70) as usize;
         // Some sources are all opaque or all transparent, as many tile rows are.
         let fill = rng.below(4);
         let data: Vec<u8> = (0..sw * sh)
@@ -638,12 +642,6 @@ fn every_scaled_method_matches_the_original_bit_for_bit() {
                 ]
             })
             .collect();
-        let area = IRect::new(
-            rng.below(cw as u32 + 20) as i32 - 10,
-            rng.below(ch as u32 + 20) as i32 - 10,
-            1 + rng.below(140) as i32,
-            1 + rng.below(140) as i32,
-        );
         let clip = match rng.below(3) {
             0 => ALL,
             _ => IRect::new(
@@ -665,43 +663,44 @@ fn every_scaled_method_matches_the_original_bit_for_bit() {
                 if alpha { c } else { c | 0xff00_0000 }
             })
             .collect();
-        let draw = |mode: Scaled, size: (usize, usize)| {
+        let draw = |paint: &dyn Fn(&mut Canvas<'_>)| {
             let mut px = under.clone();
             let mut c = canvas(&mut px, cw, ch);
             c.alpha = alpha;
-            c.rgba_scaled_with(mode, area, size, &data, opacity, clip);
+            paint(&mut c);
             px
         };
-        let want = draw(Scaled::Orig, (sw, sh));
-        for mode in modes {
-            assert!(
-                want == draw(mode, (sw, sh)),
-                "case {case}: {mode:?} differs, area={area:?} clip={clip:?} size={sw}x{sh} \
-                 opacity={opacity} alpha={alpha}"
-            );
-        }
-        // Unscaled drawing goes through the same rows.
+        let context = format!(
+            "case {case}: area={area:?} clip={clip:?} size={sw}x{sh} opacity={opacity} alpha={alpha}"
+        );
+        let size = (sw, sh);
+        let want = draw(&|c| match alpha {
+            true => c.rgba_scaled_as::<true>(area, size, &data, opacity, clip),
+            false => c.rgba_scaled_as::<false>(area, size, &data, opacity, clip),
+        });
+        let got = draw(&|c| c.rgba_scaled(area, size, &data, opacity, clip));
+        assert!(want == got, "scaled {context}");
         if area.width() * area.height() <= sw * sh {
-            let size = (area.width(), area.height());
-            let want = draw(Scaled::Orig, size);
-            for mode in modes {
-                assert!(
-                    want == draw(mode, size),
-                    "case {case}: unscaled {mode:?} differs"
-                );
-            }
+            let want = draw(&|c| match alpha {
+                true => c.rgba_as::<true>(area, &data, opacity, clip),
+                false => c.rgba_as::<false>(area, &data, opacity, clip),
+            });
+            let got = draw(&|c| c.rgba(area, &data, opacity, clip));
+            assert!(want == got, "unscaled {context}");
         }
     }
 }
 
 #[test]
-fn row_loops_match_in_both_builds() {
-    assert!(
-        !cfg!(target_arch = "x86_64") || std::is_x86_feature_detected!("avx2"),
-        "this host lacks AVX2, so only the plain build ran"
-    );
+fn row_loops_match_the_per_pixel_formulas() {
+    let opaque_and_clear = |px: &[u32]| {
+        (
+            px.iter().all(|p| p >> 24 == 0xff),
+            px.iter().all(|p| p >> 24 == 0),
+        )
+    };
     let mut rng = Rng(0x1234_5678_9abc_def1);
-    for len in (0..300).chain([1031, 4096]) {
+    for len in (1..300).chain([1031, 4096]) {
         let line: Vec<u8> = (0..len * 4)
             .map(|i| {
                 if i % 4 == 3 {
@@ -711,44 +710,48 @@ fn row_loops_match_in_both_builds() {
                 }
             })
             .collect();
-        let cols: Vec<u32> = (0..len).map(|_| rng.below(len.max(1) as u32) * 4).collect();
-        let (mut a, mut b) = (vec![0; len], vec![0; len]);
-        if len > 0 {
-            assert_eq!(
-                wide::gather(&mut a, &line, &cols),
-                wide::gather_scalar(&mut b, &line, &cols)
-            );
-            assert_eq!(a, b);
-        }
-        if len > 0 {
-            let (mut x, mut y) = (vec![0; len], vec![0; len]);
-            wide::swizzle(&mut x, &line);
-            wide::swizzle_scalar(&mut y, &line);
-            assert_eq!(x, y);
-            let px: Vec<u32> = cols.iter().map(|c| c / 4).collect();
-            let (mut p, mut q) = (vec![0; len], vec![0; len]);
-            assert_eq!(
-                wide::pick(&mut p, &x, &px),
-                wide::pick_scalar(&mut q, &x, &px)
-            );
-            assert_eq!((&p, &q), (&a, &a));
-        }
+        let argb: Vec<u32> = line
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
+            .collect();
+        let mut converted = vec![0; len];
+        assert_eq!(
+            wide::swizzle_flagged(&mut converted, &line),
+            opaque_and_clear(&argb),
+            "len={len}"
+        );
+        assert_eq!(converted, argb, "len={len}");
+        let mut converted = vec![0; len];
+        wide::swizzle(&mut converted, &line);
+        assert_eq!(converted, argb, "len={len}");
+
+        let cols: Vec<u32> = (0..len).map(|_| rng.below(len as u32)).collect();
+        let picked: Vec<u32> = cols.iter().map(|&x| argb[x as usize]).collect();
+        let (mut gathered, mut from_row) = (vec![0; len], vec![0; len]);
+        assert_eq!(
+            wide::gather(&mut gathered, &line, &cols),
+            opaque_and_clear(&picked)
+        );
+        assert_eq!(
+            wide::pick(&mut from_row, &converted, &cols),
+            opaque_and_clear(&picked)
+        );
+        assert_eq!((&gathered, &from_row), (&picked, &picked), "len={len}");
+
         for opacity in [1, 77, 128, 254, 255] {
             let row: Vec<u32> = (0..len).map(|_| rng.next()).collect();
-            let (mut x, mut y) = (row.clone(), row.clone());
-            wide::blend_src::<false>(&mut x, &a, opacity);
-            wide::blend_src_scalar::<false>(&mut y, &a, opacity);
-            assert_eq!(x, y, "len={len} opacity={opacity}");
-            let reference: Vec<u32> =
-                row.iter().zip(&a).map(|(&p, &s)| blend(p, s, opacity)).collect();
-            assert_eq!(y, reference, "len={len} opacity={opacity}");
-            let (mut x, mut y) = (row.clone(), row.clone());
-            wide::blend_src::<true>(&mut x, &a, opacity);
-            wide::blend_src_scalar::<true>(&mut y, &a, opacity);
-            assert_eq!(x, y, "alpha len={len} opacity={opacity}");
-            let reference: Vec<u32> =
-                row.iter().zip(&a).map(|(&p, &s)| blend_alpha(p, s, opacity)).collect();
-            assert_eq!(y, reference, "alpha len={len} opacity={opacity}");
+            let mut got = row.clone();
+            wide::blend_src::<false>(&mut got, &picked, opacity);
+            let want: Vec<u32> =
+                row.iter().zip(&picked).map(|(&p, &s)| blend(p, s, opacity)).collect();
+            assert_eq!(got, want, "len={len} opacity={opacity}");
+            let mut got = row.clone();
+            wide::blend_src::<true>(&mut got, &picked, opacity);
+            let want: Vec<u32> =
+                row.iter().zip(&picked).map(|(&p, &s)| blend_alpha(p, s, opacity)).collect();
+            assert_eq!(got, want, "alpha len={len} opacity={opacity}");
         }
     }
 }
