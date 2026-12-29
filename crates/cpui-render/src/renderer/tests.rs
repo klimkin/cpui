@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::text::{self, FontStyle};
-use crate::{Capture, ColorStop, FillRule, FontSpec, FontWeight, FontWeights, GradientShape};
+use crate::{
+    Bitmap, Capture, ColorStop, FillRule, FontSpec, FontWeight, FontWeights, GradientShape,
+};
 use crate::{DesktopAntialias, DesktopTextSettings};
 #[cfg(target_os = "macos")]
 use crate::{FontKind, FontStack};
@@ -533,7 +535,8 @@ fn scaled_pixels_take_the_nearest_source_pixel() {
     let mut renderer = Renderer::offscreen(12.0, 12.0, 1.0, Color::hex(0x000000)).unwrap();
     renderer.draw(|frame| {
         let clip = Rect::new(0.0, 0.0, 12.0, 9.0);
-        frame.pixels_scaled(Rect::new(2.0, 2.0, 8.0, 8.0), 2, 2, &rgba, clip);
+        let bitmap = Bitmap::from_rgba(2, 2, &rgba).unwrap();
+        frame.bitmap_scaled(Rect::new(2.0, 2.0, 8.0, 8.0), &bitmap, clip);
     });
     let image = renderer.snapshot().unwrap();
     let at = |x: usize, y: usize| image.pixels[y * image.width as usize + x] & 0xff_ffff;
@@ -552,7 +555,8 @@ fn scaled_pixels_stay_aligned_far_from_the_left_edge() {
     let mut renderer = Renderer::offscreen(8.0, 1.0, 1.0, Color::hex(0x000000)).unwrap();
     renderer.draw(|frame| {
         let rect = Rect::new(-59_996.0, 0.0, 90_000.0, 1.0);
-        frame.pixels_scaled(rect, 3, 1, &rgba, Rect::new(0.0, 0.0, 8.0, 1.0));
+        let bitmap = Bitmap::from_rgba(3, 1, &rgba).unwrap();
+        frame.bitmap_scaled(rect, &bitmap, Rect::new(0.0, 0.0, 8.0, 1.0));
     });
     let image = renderer.snapshot().unwrap();
     let row: Vec<u32> = image.pixels[..8].iter().map(|p| p & 0xff_ffff).collect();
@@ -1290,7 +1294,7 @@ fn within_rounded_nests_clips_text_images_paths_and_matches_partial_redraws() {
     let all = (0, 0, i32::MAX, i32::MAX);
     let outer = Rect::new(4.0, 4.0, 72.0, 52.0);
     let inner = Rect::new(4.0, 4.0, 40.0, 32.0);
-    let red_img = [255_u8, 0, 0, 255].repeat(4);
+    let red_img = Bitmap::from_rgba(2, 2, &[255_u8, 0, 0, 255].repeat(4)).unwrap();
     let mut path = crate::Path::new();
     path.move_to(0.0, 0.0)
         .line_to(80.0, 0.0)
@@ -1311,7 +1315,7 @@ fn within_rounded_nests_clips_text_images_paths_and_matches_partial_redraws() {
         frame.within_rounded(outer, 14.0, (0, 0), all, |frame| {
             frame.rect(outer, Color::hex(0x2563eb));
             frame.within_rounded(inner, 8.0, (0, 0), all, |frame| {
-                frame.pixels_scaled(inner, 2, 2, &red_img, bounds);
+                frame.bitmap_scaled(inner, &red_img, bounds);
                 frame.fill_path(
                     &path,
                     crate::FillRule::NonZero,

@@ -618,28 +618,41 @@ fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
             1 + rng.below(140) as i32,
             1 + rng.below(140) as i32,
         );
-        // Sources as wide as the area take their columns one to one; much wider ones, beyond
-        // 16 visible pixels each, gather them.
+        // Sources as wide as the area take their columns one to one, ones that divide it scale
+        // by whole numbers, and others by fractions, up and down.
+        let divisor = |rng: &mut Rng, n: usize| {
+            let divisors: Vec<usize> = (1..=n).filter(|&d| n.is_multiple_of(d)).collect();
+            divisors[rng.below(divisors.len() as u32) as usize]
+        };
         let sw = match rng.below(4) {
             0 => area.width(),
+            1 => divisor(&mut rng, area.width()),
             _ => 1 + rng.below(300) as usize,
         };
-        let sh = 1 + rng.below(70) as usize;
-        // Some sources are all opaque or all transparent, as many tile rows are.
-        let fill = rng.below(4);
-        let data: Vec<u8> = (0..sw * sh)
+        let sh = match rng.below(4) {
+            0 => divisor(&mut rng, area.height()),
+            _ => 1 + rng.below(70) as usize,
+        };
+        // Rows all opaque, all transparent, all translucent or mixed, as tile rows are.
+        let data: Vec<u8> = (0..sh)
             .flat_map(|_| {
-                let a = match fill {
-                    0 => 255,
-                    1 => 0,
-                    _ => random_alpha(&mut rng),
-                };
-                [
-                    rng.below(256) as u8,
-                    rng.below(256) as u8,
-                    rng.below(256) as u8,
-                    a,
-                ]
+                let fill = rng.below(4);
+                (0..sw)
+                    .flat_map(|_| {
+                        let a = match fill {
+                            0 => 255,
+                            1 => 0,
+                            2 => 1 + rng.below(254) as u8,
+                            _ => random_alpha(&mut rng),
+                        };
+                        [
+                            rng.below(256) as u8,
+                            rng.below(256) as u8,
+                            rng.below(256) as u8,
+                            a,
+                        ]
+                    })
+                    .collect::<Vec<u8>>()
             })
             .collect();
         let clip = match rng.below(3) {
@@ -678,7 +691,8 @@ fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
             true => c.rgba_scaled_as::<true>(area, size, &data, opacity, clip),
             false => c.rgba_scaled_as::<false>(area, size, &data, opacity, clip),
         });
-        let got = draw(&|c| c.rgba_scaled(area, size, &data, opacity, clip));
+        let bitmap = Bitmap::from_rgba(sw as u32, sh as u32, &data).unwrap();
+        let got = draw(&|c| c.bitmap_scaled(area, &bitmap, opacity, clip));
         assert!(want == got, "scaled {context}");
         if area.width() * area.height() <= sw * sh {
             let want = draw(&|c| match alpha {
@@ -723,22 +737,15 @@ fn row_loops_match_the_per_pixel_formulas() {
             "len={len}"
         );
         assert_eq!(converted, argb, "len={len}");
-        let mut converted = vec![0; len];
-        wide::swizzle(&mut converted, &line);
-        assert_eq!(converted, argb, "len={len}");
 
         let cols: Vec<u32> = (0..len).map(|_| rng.below(len as u32)).collect();
         let picked: Vec<u32> = cols.iter().map(|&x| argb[x as usize]).collect();
-        let (mut gathered, mut from_row) = (vec![0; len], vec![0; len]);
-        assert_eq!(
-            wide::gather(&mut gathered, &line, &cols),
-            opaque_and_clear(&picked)
-        );
+        let mut from_row = vec![0; len];
         assert_eq!(
             wide::pick(&mut from_row, &converted, &cols),
             opaque_and_clear(&picked)
         );
-        assert_eq!((&gathered, &from_row), (&picked, &picked), "len={len}");
+        assert_eq!(from_row, picked, "len={len}");
 
         for opacity in [1, 77, 128, 254, 255] {
             let row: Vec<u32> = (0..len).map(|_| rng.next()).collect();

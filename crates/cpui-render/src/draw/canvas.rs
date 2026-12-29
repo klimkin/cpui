@@ -3,17 +3,20 @@
 //! [`Canvas`] works in physical pixels; [`Stroke`] coordinates are logical pixels.
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-use std::ops::Range;
 
 use crate::geometry::pixel;
 use crate::parallel;
 use crate::text::glyphs::GlyphFormat;
 use crate::vector::{VectorScratch, draw_strokes_direct};
 
+mod bitmap;
 mod layer;
 mod shade;
 mod wall;
 mod wide;
+
+pub use bitmap::Bitmap;
+use bitmap::Fill;
 
 pub(crate) use shade::{Ink, Shade};
 pub(crate) use wall::{Tinted, Wall};
@@ -1023,10 +1026,36 @@ impl Canvas<'_> {
     /// Panics if `data` is shorter than 4 bytes per pixel of `area` and the visible part reaches
     /// past it.
     pub(crate) fn rgba(&mut self, area: IRect, data: &[u8], opacity: u32, clip: IRect) {
-        let size = (area.width(), area.height());
         match self.alpha {
-            true => self.rgba_rows::<true>(area, size, data, opacity, clip),
-            false => self.rgba_rows::<false>(area, size, data, opacity, clip),
+            true => self.rgba_rows::<true>(area, data, opacity, clip),
+            false => self.rgba_rows::<false>(area, data, opacity, clip),
+        }
+    }
+
+    /// Draws [`Self::rgba`] a row at a time: a row of opaque pixels at full opacity is copied, and
+    /// one of transparent pixels is skipped.
+    fn rgba_rows<const ALPHA: bool>(
+        &mut self,
+        area: IRect,
+        data: &[u8],
+        opacity: u32,
+        clip: IRect,
+    ) {
+        let Some(v) = self.visible(area, clip) else {
+            return;
+        };
+        if opacity == 0 {
+            return;
+        }
+        let (w, x0, n) = (area.width(), (v.x0 - area.x0) as usize, v.width());
+        let mut src = vec![0u32; n];
+        for y in v.y0..v.y1 {
+            let at = ((y - area.y0) as usize * w + x0) * 4;
+            match Fill::of(wide::swizzle_flagged(&mut src, &data[at..at + n * 4])) {
+                Fill::Clear => {}
+                Fill::Opaque if opacity >= 255 => self.row(y, v).copy_from_slice(&src),
+                _ => wide::blend_src::<ALPHA>(self.row(y, v), &src, opacity),
+            }
         }
     }
 
@@ -1061,113 +1090,79 @@ impl Canvas<'_> {
         );
     }
 
-    /// Scales a non-premultiplied RGBA bitmap of `size` into `area` by nearest neighbor.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `data` is shorter than 4 bytes per pixel of `size`.
-    pub(crate) fn rgba_scaled(
+    /// Scales `bitmap` into `area` by nearest neighbor at `opacity` (0–255), as 0.4.3's
+    /// `rgba_scaled` drew the RGBA it was converted from. A source row is picked once however many
+    /// rows repeat it, a row of opaque pixels at full opacity is copied, and one of transparent
+    /// pixels is skipped.
+    pub(crate) fn bitmap_scaled(
         &mut self,
         area: IRect,
-        (width, height): (usize, usize),
-        data: &[u8],
+        bitmap: &Bitmap,
         opacity: u32,
         clip: IRect,
     ) {
         match self.alpha {
-            true => self.rgba_rows::<true>(area, (width, height), data, opacity, clip),
-            false => self.rgba_rows::<false>(area, (width, height), data, opacity, clip),
+            true => self.bitmap_rows::<true>(area, bitmap, opacity, clip),
+            false => self.bitmap_rows::<false>(area, bitmap, opacity, clip),
         }
     }
 
-    /// Draws the bitmap of `size` into `area` a row at a time, for [`Self::rgba`] and
-    /// [`Self::rgba_scaled`]. A source row is converted once however many rows repeat it, a row
-    /// of opaque pixels at full opacity is copied, and one of transparent pixels is skipped.
-    fn rgba_rows<const ALPHA: bool>(
+    /// [`Self::bitmap_scaled`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn bitmap_rows<const ALPHA: bool>(
         &mut self,
         area: IRect,
-        (width, height): (usize, usize),
-        data: &[u8],
+        bitmap: &Bitmap,
         opacity: u32,
         clip: IRect,
     ) {
-        /// Where a row of source pixels comes from.
-        enum Columns {
-            /// The visible columns one to one, as unscaled.
-            Slice,
-            /// Picked from the source columns the visible ones span, converted at once.
-            Span {
-                span: Range<usize>,
-                cols: Vec<u32>,
-                converted: Vec<u32>,
-            },
-            /// Gathered one by one, when they are few next to the span.
-            Gather(Vec<u32>),
-        }
-
         let Some(v) = self.visible(area, clip) else {
             return;
         };
-        if width == 0 || height == 0 || opacity == 0 {
+        if opacity == 0 {
             return;
         }
+        let (width, height) = (bitmap.width, bitmap.height);
         let (w, h) = (area.width(), area.height());
         let (x0, n) = ((v.x0 - area.x0) as usize, v.width());
-        let mut columns = if width == w {
-            Columns::Slice
-        } else {
-            // The same columns as `rgba_scaled_as`.
+        // The same columns as `rgba_scaled_as`, unless they map one to one.
+        let cols = (width != w).then(|| {
             let step = ((width as u64) << 32).div_ceil(w as u64);
             let first = x0 as u64 * step;
-            let cols: Vec<u32> = (0..n as u64)
+            (0..n as u64)
                 .map(|i| (((first + i * step) >> 32) as usize).min(width - 1) as u32)
-                .collect();
-            // Columns never decrease, so the visible ones span cols[0]..=cols[n - 1].
-            let span = cols[0] as usize..cols[n - 1] as usize + 1;
-            // With fewer than one visible column in 16 spanned columns, gathering beats
-            // converting the span.
-            match n * 16 >= span.len() {
-                true => Columns::Span {
-                    span,
-                    cols,
-                    converted: vec![0; width],
-                },
-                false => Columns::Gather(cols),
-            }
-        };
-        let mut src = vec![0u32; n];
-        let (mut last, mut opaque, mut clear) = (usize::MAX, false, false);
+                .collect::<Vec<u32>>()
+        });
+        let mut picked = vec![0u32; cols.as_ref().map_or(0, Vec::len)];
+        let (mut last, mut fill) = (usize::MAX, Fill::Mixed);
         for y in v.y0..v.y1 {
             let row = ((y - area.y0) as usize * height / h).min(height - 1);
-            if row != last {
-                let line = &data[row * width * 4..];
-                (opaque, clear) = match &mut columns {
-                    Columns::Slice => wide::swizzle_flagged(&mut src, &line[x0 * 4..(x0 + n) * 4]),
-                    Columns::Span {
-                        span,
-                        cols,
-                        converted,
-                    } => {
-                        let bytes = &line[span.start * 4..span.end * 4];
-                        wide::swizzle(&mut converted[span.clone()], bytes);
-                        wide::pick(&mut src, converted, cols)
+            let line = &bitmap.pixels[row * width..(row + 1) * width];
+            let src = match &cols {
+                None => {
+                    fill = bitmap.fills[row];
+                    &line[x0..x0 + n]
+                }
+                Some(cols) => {
+                    if row != last {
+                        // The visible columns can be all opaque or all transparent in a mixed row.
+                        fill = match bitmap.fills[row] {
+                            Fill::Clear => Fill::Clear,
+                            _ => Fill::of(wide::pick(&mut picked, line, cols)),
+                        };
+                        last = row;
                     }
-                    Columns::Gather(cols) => wide::gather(&mut src, &line[..width * 4], cols),
-                };
-                last = row;
-            }
-            if clear {
-                continue;
-            }
-            let out = self.row(y, v);
-            match opaque && opacity >= 255 {
-                true => out.copy_from_slice(&src),
-                false => wide::blend_src::<ALPHA>(out, &src, opacity),
+                    &picked[..]
+                }
+            };
+            match fill {
+                Fill::Clear => {}
+                Fill::Opaque if opacity >= 255 => self.row(y, v).copy_from_slice(src),
+                _ => wide::blend_src::<ALPHA>(self.row(y, v), src, opacity),
             }
         }
     }
 
-    /// The per-pixel loop [`Self::rgba_scaled`] used to run, as the tests' reference.
+    /// The per-pixel loop 0.4.3's `rgba_scaled` ran, as the reference for [`Self::bitmap_scaled`].
     #[cfg(test)]
     fn rgba_scaled_as<const ALPHA: bool>(
         &mut self,

@@ -251,33 +251,6 @@ wide! {
     }
 }
 
-/// Pixel `x` of non-premultiplied RGBA8 row `line` as `0xAARRGGBB`.
-#[inline(always)]
-fn argb(line: &[u8], x: usize) -> u32 {
-    let rgba = u32::from_le_bytes([
-        line[x * 4],
-        line[x * 4 + 1],
-        line[x * 4 + 2],
-        line[x * 4 + 3],
-    ]);
-    (rgba & 0xff00_ff00) | ((rgba >> 16) & 0xff) | ((rgba & 0xff) << 16)
-}
-
-wide! {
-    /// Sets `out` to the pixels of RGBA8 `line` at `cols`, as `0xAARRGGBB`, and returns whether
-    /// they are all opaque and whether they are all transparent.
-    fn gather(out: &mut [u32], line: &[u8], cols: &[u32]) -> (bool, bool) {
-        let (mut and, mut or) = (0xff00_0000u32, 0u32);
-        for (p, &x) in out.iter_mut().zip(cols) {
-            let c = argb(line, x as usize);
-            *p = c;
-            and &= c;
-            or |= c;
-        }
-        (and >> 24 == 0xff, or >> 24 == 0)
-    }
-}
-
 /// The RGBA8 pixel `rgba`, read little-endian, as `0xAARRGGBB`.
 #[inline(always)]
 fn argb_le(rgba: [u8; 4]) -> u32 {
@@ -286,17 +259,8 @@ fn argb_le(rgba: [u8; 4]) -> u32 {
 }
 
 wide! {
-    /// Sets `out` to the pixels of RGBA8 `line` as `0xAARRGGBB`.
-    fn swizzle(out: &mut [u32], line: &[u8]) {
-        for (p, rgba) in out.iter_mut().zip(line.as_chunks::<4>().0) {
-            *p = argb_le(*rgba);
-        }
-    }
-}
-
-wide! {
-    /// As [`swizzle`], and returns whether the pixels are all opaque and whether they are all
-    /// transparent. Callers that learn this from [`pick`] call [`swizzle`], which skips the check.
+    /// Sets `out` to the pixels of RGBA8 `line` as `0xAARRGGBB`, and returns whether they are all
+    /// opaque and whether they are all transparent.
     fn swizzle_flagged(out: &mut [u32], line: &[u8]) -> (bool, bool) {
         let (mut and, mut or) = (0xff00_0000u32, 0u32);
         for (p, rgba) in out.iter_mut().zip(line.as_chunks::<4>().0) {

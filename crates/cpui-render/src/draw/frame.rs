@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use crate::cache::StrokeCache;
 use crate::draw::canvas::{
-    BLEND_COST, Canvas, Covered, IRect, Ink, Scratch, Shade, Stroke, Tinted, Wall, corner_tiles,
-    stroke_area,
+    BLEND_COST, Bitmap, Canvas, Covered, IRect, Ink, Scratch, Shade, Stroke, Tinted, Wall,
+    corner_tiles, stroke_area,
 };
 use crate::geometry::{Corners, pixel, pixel_round, round_half_up};
 use crate::gradient::{self, ColorStop, Fine, GradientShape, Layout};
@@ -545,7 +545,8 @@ impl Frame<'_> {
     /// Draws a non-premultiplied RGBA image scaled to `rect` (logical pixels), unfiltered.
     ///
     /// Nothing is drawn outside `clip`, or at all when `rgba` is shorter than `width * height * 4`
-    /// bytes.
+    /// bytes. Each call converts the pixels; convert an image drawn more than once to a [`Bitmap`]
+    /// and draw it with [`Self::bitmap_scaled`].
     ///
     /// # Examples
     ///
@@ -559,15 +560,36 @@ impl Frame<'_> {
     /// # });
     /// ```
     pub fn pixels_scaled(&mut self, rect: Rect, width: u32, height: u32, rgba: &[u8], clip: Rect) {
+        let len = width as usize * height as usize * 4;
+        let bitmap = rgba.get(..len).and_then(|rgba| Bitmap::from_rgba(width, height, rgba));
+        if let Some(bitmap) = bitmap {
+            self.bitmap_scaled(rect, &bitmap, clip);
+        }
+    }
+
+    /// Draws `bitmap` scaled to `rect` (logical pixels), unfiltered. Nothing is drawn outside
+    /// `clip`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use cpui_render::{Bitmap, Rect};
+    /// # cpui_render::doctest::frame(|frame| {
+    /// // Scale a 2 × 2 image up to 40 × 40.
+    /// let bitmap = Bitmap::from_rgba(2, 2, &[255_u8; 16]).unwrap();
+    /// let clip = frame.bounds();
+    /// frame.bitmap_scaled(Rect::new(10.0, 10.0, 40.0, 40.0), &bitmap, clip);
+    /// # });
+    /// ```
+    pub fn bitmap_scaled(&mut self, rect: Rect, bitmap: &Bitmap, clip: Rect) {
         let opacity = self.pixel_opacity();
-        let size = (width as usize, height as usize);
-        if opacity == 0 || rgba.len() < size.0 * size.1 * 4 {
+        if opacity == 0 {
             return;
         }
         let area = self.area(rect);
         let clip = self.clip(clip);
         self.settle(area.intersect(clip));
-        self.canvas.rgba_scaled(area, size, rgba, opacity, clip);
+        self.canvas.bitmap_scaled(area, bitmap, opacity, clip);
     }
 
     /// Draws the base layer: the opaque rectangles `rects` that lie directly on the background,

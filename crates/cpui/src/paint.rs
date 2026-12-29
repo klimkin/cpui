@@ -599,8 +599,9 @@ fn paint_node<A: App>(
         Content::Image(bitmap) => {
             // Drawn smaller, the copy averaged to the size.
             let bitmap = ctx.images.get(bitmap, inner, frame.scale()).unwrap_or(bitmap);
-            let (w, h) = bitmap.size();
-            frame.pixels_scaled(inner, w, h, bitmap.rgba(), visible);
+            if let Some(drawable) = bitmap.drawable() {
+                frame.bitmap_scaled(inner, drawable, visible);
+            }
         }
         Content::Custom { key, .. } => {
             let key = *key;
