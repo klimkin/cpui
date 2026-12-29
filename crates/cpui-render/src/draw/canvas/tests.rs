@@ -581,3 +581,177 @@ fn shadows_blend_their_flat_parts_as_each_pixel_would() {
         assert!(got == want, "{case}");
     }
 }
+
+/// xorshift64*, so the comparison below needs no dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
+    }
+
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+}
+
+/// A random alpha, weighted toward the transparent and opaque pixels raster tiles hold.
+fn random_alpha(rng: &mut Rng) -> u8 {
+    match rng.below(4) {
+        0 => 0,
+        1 | 2 => 255,
+        _ => rng.below(256) as u8,
+    }
+}
+
+#[test]
+fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for case in 0..3000 {
+        let (cw, ch) = (1 + rng.below(90) as usize, 1 + rng.below(90) as usize);
+        let area = IRect::new(
+            rng.below(cw as u32 + 20) as i32 - 10,
+            rng.below(ch as u32 + 20) as i32 - 10,
+            1 + rng.below(140) as i32,
+            1 + rng.below(140) as i32,
+        );
+        // Sources as wide as the area take their columns one to one; much wider ones, beyond
+        // 16 visible pixels each, gather them.
+        let sw = match rng.below(4) {
+            0 => area.width(),
+            _ => 1 + rng.below(300) as usize,
+        };
+        let sh = 1 + rng.below(70) as usize;
+        // Some sources are all opaque or all transparent, as many tile rows are.
+        let fill = rng.below(4);
+        let data: Vec<u8> = (0..sw * sh)
+            .flat_map(|_| {
+                let a = match fill {
+                    0 => 255,
+                    1 => 0,
+                    _ => random_alpha(&mut rng),
+                };
+                [
+                    rng.below(256) as u8,
+                    rng.below(256) as u8,
+                    rng.below(256) as u8,
+                    a,
+                ]
+            })
+            .collect();
+        let clip = match rng.below(3) {
+            0 => ALL,
+            _ => IRect::new(
+                rng.below(cw as u32) as i32,
+                rng.below(ch as u32) as i32,
+                rng.below(cw as u32) as i32,
+                rng.below(ch as u32) as i32,
+            ),
+        };
+        let opacity = match rng.below(3) {
+            0 => 255,
+            1 => 0,
+            _ => rng.below(256),
+        };
+        let alpha = rng.below(2) == 0;
+        let under: Vec<u32> = (0..cw * ch)
+            .map(|_| {
+                let c = rng.next();
+                if alpha { c } else { c | 0xff00_0000 }
+            })
+            .collect();
+        let draw = |paint: &dyn Fn(&mut Canvas<'_>)| {
+            let mut px = under.clone();
+            let mut c = canvas(&mut px, cw, ch);
+            c.alpha = alpha;
+            paint(&mut c);
+            px
+        };
+        let context = format!(
+            "case {case}: area={area:?} clip={clip:?} size={sw}x{sh} opacity={opacity} alpha={alpha}"
+        );
+        let size = (sw, sh);
+        let want = draw(&|c| match alpha {
+            true => c.rgba_scaled_as::<true>(area, size, &data, opacity, clip),
+            false => c.rgba_scaled_as::<false>(area, size, &data, opacity, clip),
+        });
+        let got = draw(&|c| c.rgba_scaled(area, size, &data, opacity, clip));
+        assert!(want == got, "scaled {context}");
+        if area.width() * area.height() <= sw * sh {
+            let want = draw(&|c| match alpha {
+                true => c.rgba_as::<true>(area, &data, opacity, clip),
+                false => c.rgba_as::<false>(area, &data, opacity, clip),
+            });
+            let got = draw(&|c| c.rgba(area, &data, opacity, clip));
+            assert!(want == got, "unscaled {context}");
+        }
+    }
+}
+
+#[test]
+fn row_loops_match_the_per_pixel_formulas() {
+    let opaque_and_clear = |px: &[u32]| {
+        (
+            px.iter().all(|p| p >> 24 == 0xff),
+            px.iter().all(|p| p >> 24 == 0),
+        )
+    };
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    for len in (1..300).chain([1031, 4096]) {
+        let line: Vec<u8> = (0..len * 4)
+            .map(|i| {
+                if i % 4 == 3 {
+                    random_alpha(&mut rng)
+                } else {
+                    rng.below(256) as u8
+                }
+            })
+            .collect();
+        let argb: Vec<u32> = line
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
+            .collect();
+        let mut converted = vec![0; len];
+        assert_eq!(
+            wide::swizzle_flagged(&mut converted, &line),
+            opaque_and_clear(&argb),
+            "len={len}"
+        );
+        assert_eq!(converted, argb, "len={len}");
+        let mut converted = vec![0; len];
+        wide::swizzle(&mut converted, &line);
+        assert_eq!(converted, argb, "len={len}");
+
+        let cols: Vec<u32> = (0..len).map(|_| rng.below(len as u32)).collect();
+        let picked: Vec<u32> = cols.iter().map(|&x| argb[x as usize]).collect();
+        let (mut gathered, mut from_row) = (vec![0; len], vec![0; len]);
+        assert_eq!(
+            wide::gather(&mut gathered, &line, &cols),
+            opaque_and_clear(&picked)
+        );
+        assert_eq!(
+            wide::pick(&mut from_row, &converted, &cols),
+            opaque_and_clear(&picked)
+        );
+        assert_eq!((&gathered, &from_row), (&picked, &picked), "len={len}");
+
+        for opacity in [1, 77, 128, 254, 255] {
+            let row: Vec<u32> = (0..len).map(|_| rng.next()).collect();
+            let mut got = row.clone();
+            wide::blend_src::<false>(&mut got, &picked, opacity);
+            let want: Vec<u32> =
+                row.iter().zip(&picked).map(|(&p, &s)| blend(p, s, opacity, false)).collect();
+            assert_eq!(got, want, "len={len} opacity={opacity}");
+            let mut got = row.clone();
+            wide::blend_src::<true>(&mut got, &picked, opacity);
+            let want: Vec<u32> =
+                row.iter().zip(&picked).map(|(&p, &s)| blend(p, s, opacity, true)).collect();
+            assert_eq!(got, want, "alpha len={len} opacity={opacity}");
+        }
+    }
+}
