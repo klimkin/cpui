@@ -618,28 +618,41 @@ fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
             1 + rng.below(140) as i32,
             1 + rng.below(140) as i32,
         );
-        // Sources as wide as the area take their columns one to one; much wider ones, beyond
-        // 16 visible pixels each, gather them.
+        // Sources as wide as the area take their columns one to one, ones that divide it scale
+        // by whole numbers, and others by fractions, up and down.
+        let divisor = |rng: &mut Rng, n: usize| {
+            let divisors: Vec<usize> = (1..=n).filter(|&d| n.is_multiple_of(d)).collect();
+            divisors[rng.below(divisors.len() as u32) as usize]
+        };
         let sw = match rng.below(4) {
             0 => area.width(),
+            1 => divisor(&mut rng, area.width()),
             _ => 1 + rng.below(300) as usize,
         };
-        let sh = 1 + rng.below(70) as usize;
-        // Some sources are all opaque or all transparent, as many tile rows are.
-        let fill = rng.below(4);
-        let data: Vec<u8> = (0..sw * sh)
+        let sh = match rng.below(4) {
+            0 => divisor(&mut rng, area.height()),
+            _ => 1 + rng.below(70) as usize,
+        };
+        // Rows all opaque, all transparent, all translucent or mixed, as tile rows are.
+        let data: Vec<u8> = (0..sh)
             .flat_map(|_| {
-                let a = match fill {
-                    0 => 255,
-                    1 => 0,
-                    _ => random_alpha(&mut rng),
-                };
-                [
-                    rng.below(256) as u8,
-                    rng.below(256) as u8,
-                    rng.below(256) as u8,
-                    a,
-                ]
+                let fill = rng.below(4);
+                (0..sw)
+                    .flat_map(|_| {
+                        let a = match fill {
+                            0 => 255,
+                            1 => 0,
+                            2 => 1 + rng.below(254) as u8,
+                            _ => random_alpha(&mut rng),
+                        };
+                        [
+                            rng.below(256) as u8,
+                            rng.below(256) as u8,
+                            rng.below(256) as u8,
+                            a,
+                        ]
+                    })
+                    .collect::<Vec<u8>>()
             })
             .collect();
         let clip = match rng.below(3) {
@@ -680,6 +693,9 @@ fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
         });
         let got = draw(&|c| c.rgba_scaled(area, size, &data, opacity, clip));
         assert!(want == got, "scaled {context}");
+        let bitmap = Bitmap::from_rgba(sw as u32, sh as u32, &data).unwrap();
+        let got = draw(&|c| c.bitmap_scaled(area, &bitmap, opacity, clip));
+        assert!(want == got, "bitmap {context}");
         if area.width() * area.height() <= sw * sh {
             let want = draw(&|c| match alpha {
                 true => c.rgba_as::<true>(area, &data, opacity, clip),
@@ -689,6 +705,12 @@ fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
             assert!(want == got, "unscaled {context}");
         }
     }
+}
+
+#[test]
+fn bitmap_sizes_whose_byte_count_overflows_are_refused() {
+    assert!(Bitmap::from_rgba(1 << 31, 1 << 31, &[]).is_none());
+    assert!(Bitmap::from_rgba(u32::MAX, u32::MAX, &[]).is_none());
 }
 
 #[test]

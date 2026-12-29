@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use super::{Element, Kind, Response, Ui, Widget};
 use crate::element::Content;
@@ -32,6 +32,8 @@ pub struct Bitmap {
     height: u32,
     rgba: Arc<[u8]>,
     key: u64,
+    /// `rgba` converted for drawing on first use, shared by clones.
+    drawable: Arc<OnceLock<Option<cpui_render::Bitmap>>>,
 }
 
 impl PartialEq for Bitmap {
@@ -63,6 +65,7 @@ impl Bitmap {
             height,
             rgba,
             key: NEXT.fetch_add(1, Ordering::Relaxed),
+            drawable: Arc::default(),
         })
     }
 
@@ -221,6 +224,13 @@ impl Bitmap {
     /// ```
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
+    }
+
+    /// The pixels as the renderer draws them, converted once.
+    pub(crate) fn drawable(&self) -> Option<&cpui_render::Bitmap> {
+        self.drawable
+            .get_or_init(|| cpui_render::Bitmap::from_rgba(self.width, self.height, &self.rgba))
+            .as_ref()
     }
 
     /// Tells images apart: shared by clones, and new for each bitmap made, even from reused pixels.

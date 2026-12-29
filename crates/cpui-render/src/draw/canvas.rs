@@ -10,10 +10,14 @@ use crate::parallel;
 use crate::text::glyphs::GlyphFormat;
 use crate::vector::{VectorScratch, draw_strokes_direct};
 
+mod bitmap;
 mod layer;
 mod shade;
 mod wall;
 mod wide;
+
+pub use bitmap::Bitmap;
+use bitmap::Fill;
 
 pub(crate) use shade::{Ink, Shade};
 pub(crate) use wall::{Tinted, Wall};
@@ -1168,6 +1172,91 @@ impl Canvas<'_> {
                     match opaque && opacity >= 255 {
                         true => out.copy_from_slice(&src),
                         false => wide::blend_src::<ALPHA>(out, &src, opacity),
+                    }
+                }
+            },
+        );
+    }
+
+    /// Scales `bitmap` into `area` by nearest neighbor at `opacity` (0–255), as `rgba_scaled_as`
+    /// draws the RGBA it was converted from. A source row is picked once however many rows repeat
+    /// it, a row of opaque pixels at full opacity is copied, and one of transparent pixels is
+    /// skipped.
+    pub(crate) fn bitmap_scaled(
+        &mut self,
+        area: IRect,
+        bitmap: &Bitmap,
+        opacity: u32,
+        clip: IRect,
+    ) {
+        match self.alpha {
+            true => self.bitmap_rows::<true>(area, bitmap, opacity, clip),
+            false => self.bitmap_rows::<false>(area, bitmap, opacity, clip),
+        }
+    }
+
+    /// [`Self::bitmap_scaled`] with the canvas mode fixed, so that its loops do not branch on it.
+    fn bitmap_rows<const ALPHA: bool>(
+        &mut self,
+        area: IRect,
+        bitmap: &Bitmap,
+        opacity: u32,
+        clip: IRect,
+    ) {
+        let Some(v) = self.visible(area, clip) else {
+            return;
+        };
+        if opacity == 0 {
+            return;
+        }
+        let (width, height) = (bitmap.width, bitmap.height);
+        let (w, h) = (area.width(), area.height());
+        let (x0, n) = ((v.x0 - area.x0) as usize, v.width());
+        // The same columns as `rgba_scaled_as`, unless they map one to one.
+        let cols = (width != w).then(|| {
+            let step = ((width as u64) << 32).div_ceil(w as u64);
+            let first = x0 as u64 * step;
+            (0..n as u64)
+                .map(|i| (((first + i * step) >> 32) as usize).min(width - 1) as u32)
+                .collect::<Vec<u32>>()
+        });
+        let (stride, threads) = (self.stride, self.threads);
+        let work = v.pixels() * BLEND_COST;
+        parallel::bands(
+            self.lines(v.y0, v.y1),
+            stride,
+            threads,
+            work,
+            |first, band| {
+                let mut picked = vec![0u32; cols.as_ref().map_or(0, Vec::len)];
+                let (mut last, mut fill) = (usize::MAX, Fill::Mixed);
+                for (i, line) in band.chunks_mut(stride).enumerate() {
+                    let y = v.y0 + (first + i) as i32;
+                    let row = ((y - area.y0) as usize * height / h).min(height - 1);
+                    let pixels = &bitmap.pixels[row * width..(row + 1) * width];
+                    let src = match &cols {
+                        None => {
+                            fill = bitmap.fills[row];
+                            &pixels[x0..x0 + n]
+                        }
+                        Some(cols) => {
+                            if row != last {
+                                // The visible columns can be all opaque or all transparent in a
+                                // mixed row.
+                                fill = match bitmap.fills[row] {
+                                    Fill::Clear => Fill::Clear,
+                                    _ => Fill::of(wide::pick(&mut picked, pixels, cols)),
+                                };
+                                last = row;
+                            }
+                            &picked[..]
+                        }
+                    };
+                    let out = &mut line[v.x0 as usize..v.x1 as usize];
+                    match fill {
+                        Fill::Clear => {}
+                        Fill::Opaque if opacity >= 255 => out.copy_from_slice(src),
+                        _ => wide::blend_src::<ALPHA>(out, src, opacity),
                     }
                 }
             },
