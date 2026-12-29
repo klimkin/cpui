@@ -706,6 +706,12 @@ fn bitmaps_draw_as_the_per_pixel_loops_did_bit_for_bit() {
 }
 
 #[test]
+fn bitmap_sizes_whose_byte_count_overflows_are_refused() {
+    assert!(Bitmap::from_rgba(1 << 31, 1 << 31, &[]).is_none());
+    assert!(Bitmap::from_rgba(u32::MAX, u32::MAX, &[]).is_none());
+}
+
+#[test]
 fn row_loops_match_the_per_pixel_formulas() {
     let opaque_and_clear = |px: &[u32]| {
         (

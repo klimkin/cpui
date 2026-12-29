@@ -50,7 +50,8 @@ impl Bitmap {
     /// ```
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
         let (width, height) = (width as usize, height as usize);
-        if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        let bytes = width.checked_mul(height)?.checked_mul(4)?;
+        if width == 0 || height == 0 || rgba.len() != bytes {
             return None;
         }
         let mut pixels = vec![0; width * height].into_boxed_slice();
